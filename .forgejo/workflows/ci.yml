@@ -24,6 +24,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Incremental compilation off. Each dependency or toolchain change starts a
+  # new incremental dir per crate and cargo never deletes the old ones, so they
+  # grow without bound on the named target volumes (they were about half of the
+  # runner's disk). CI gains little from them.
+  CARGO_INCREMENTAL: "0"
   # Cargo's automatic cache GC must stay off here. Its last-use database
   # lives in $CARGO_HOME/.global-cache, which is baked into the image, not on
   # the shared registry volume — so every fresh job container believes the
