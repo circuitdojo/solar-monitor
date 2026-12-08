@@ -319,3 +319,35 @@ pub struct WriteSettingRequestDto {
     /// for Toggle, "HH:MM-HH:MM" for TimeWindow.
     pub value: String,
 }
+
+// Historical data bounds (earliest/latest stored timestamp for a device or system)
+
+#[derive(Type, Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataBoundsDto {
+    pub earliest: Option<DateTime<Utc>>,
+    pub latest: Option<DateTime<Utc>>,
+}
+
+// Quick charge (timed AC-charge override with automatic restore)
+
+#[derive(Type, Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StartQuickChargeRequestDto {
+    /// Session duration in minutes (default 60, range 5..=240).
+    pub duration_minutes: Option<u32>,
+}
+
+#[derive(Type, Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickChargeStatusDto {
+    pub device_id: String,
+    pub active: bool,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ends_at: Option<DateTime<Utc>>,
+    pub duration_minutes: Option<u32>,
+    /// True after expiry or stop request while the server is still retrying
+    /// restoration of the inverter's original settings.
+    pub restoring: bool,
+    pub last_error: Option<String>,
+}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'preact/hooks'
-import { DeviceSettingDto, SettingValueDto } from '../../types/ts'
+import { DeviceSettingDto, QuickChargeStatusDto, SettingValueDto } from '../../types/ts'
 import { DeviceSelect, useDeviceSelection, useDevices } from './device-select'
 import { PageShell, PageTitle } from './layout'
 
@@ -138,6 +138,9 @@ export function SettingsPage() {
   const { device, select } = useDeviceSelection('selectedDeviceId', devices ? settable : null)
   const [settings, setSettings] = useState<DeviceSettingDto[] | null>(null)
   const [settingsError, setSettingsError] = useState<string | null>(null)
+  const [qcStatus, setQcStatus] = useState<QuickChargeStatusDto | null>(null)
+  const [qcStopping, setQcStopping] = useState(false)
+  const [reloadKey, setReloadKey] = useState(0)
   const error = devicesError || settingsError
   const loaded = devices != null
   const deviceId = device?.id ?? null
@@ -145,20 +148,43 @@ export function SettingsPage() {
   useEffect(() => {
     setSettings(null)
     setSettingsError(null)
+    setQcStatus(null)
     if (!deviceId) return
     let cancelled = false
     async function load() {
       try {
-        const res = await fetch(`/api/v1/devices/${deviceId}/settings`)
+        const [res, qcRes] = await Promise.all([
+          fetch(`/api/v1/devices/${deviceId}/settings`),
+          fetch(`/api/v1/devices/${deviceId}/quick-charge`).catch(() => null),
+        ])
         if (!res.ok) throw new Error((await res.json()).details || res.statusText)
-        if (!cancelled) setSettings(await res.json())
+        const data = await res.json()
+        const qc = qcRes && qcRes.ok ? await qcRes.json() : null
+        if (!cancelled) {
+          setSettings(data)
+          setQcStatus(qc)
+        }
       } catch (e) {
         if (!cancelled) setSettingsError(String(e))
       }
     }
     load()
     return () => { cancelled = true }
-  }, [deviceId])
+  }, [deviceId, reloadKey])
+
+  async function stopQuickCharge() {
+    if (!deviceId) return
+    setQcStopping(true)
+    try {
+      const res = await fetch(`/api/v1/devices/${deviceId}/quick-charge`, { method: 'DELETE' })
+      if (!res.ok) throw new Error((await res.json()).details || res.statusText)
+      setReloadKey(k => k + 1)
+    } catch (e) {
+      setSettingsError(String(e))
+    } finally {
+      setQcStopping(false)
+    }
+  }
 
   const groups = useMemo(() => {
     const out = new Map<string, DeviceSettingDto[]>()
@@ -186,6 +212,35 @@ export function SettingsPage() {
         Values are read from the inverter's holding registers. Writes are range-checked and
         read back to confirm — changes take effect on the inverter immediately.
       </div>
+      {qcStatus?.active && (
+        <div
+          class="vz-card p-3 flex items-center justify-between gap-3 flex-wrap text-sm"
+          style={{ borderColor: qcStatus.restoring ? 'var(--vz-pv)' : 'var(--vz-batt)' }}
+        >
+          <span style={{ color: 'var(--vz-ink)' }}>
+            {qcStatus.restoring ? (
+              <>
+                <strong>Quick Charge is restoring previous settings</strong>
+                {qcStatus.lastError ? ` (${qcStatus.lastError})` : ' — retrying automatically.'}
+              </>
+            ) : (
+              <>
+                <strong>Quick Charge is active</strong>
+                {qcStatus.endsAt ? ` until ${new Date(qcStatus.endsAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
+                {' — AC charge settings are temporarily overridden and will be restored when it finishes.'}
+              </>
+            )}
+          </span>
+          <button
+            type="button"
+            class="vz-btn vz-btn-danger text-xs shrink-0"
+            disabled={qcStopping}
+            onClick={stopQuickCharge}
+          >
+            {qcStopping ? 'Stopping…' : qcStatus.restoring ? 'Retry Restore' : 'Stop Quick Charge'}
+          </button>
+        </div>
+      )}
       {error && <div class="vz-card p-4" style={{ color: 'var(--vz-crit)' }}>Error: {error}</div>}
       {!error && !loaded && <div class="p-4" style={{ color: 'var(--vz-ink-3)' }}>Loading…</div>}
       {!error && loaded && !device && (
