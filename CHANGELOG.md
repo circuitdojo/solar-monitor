@@ -4,6 +4,34 @@ All notable changes to Solar Monitor are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-07
+
+### Added
+
+- **Quick Charge:** Timed rapid battery charging from the Dashboard Battery
+  card (single inverter and Combined parallel view), mirroring the EG4 app's
+  quick-charge function. Offers 30 min / 1 h / 2 h / 3 h duration presets,
+  live countdown, and Stop/Retry controls. Backed by documented EG4 6000XP
+  AC-charge holding registers (`SettingsAccess`), leaving charge current
+  limits untouched and persisting pre-override settings in SQLite
+  (`005_quick_charge.sql`) so they are restored automatically on expiry,
+  manual stop, or restart after power loss (`GET /api/v1/quick-charge`,
+  `GET/POST/DELETE /api/v1/devices/{id}/quick-charge`). The Settings page
+  displays an active/restoring banner while Quick Charge is running.
+- **Long-range charts and historical browsing:** Dashboard charts now support
+  `1h`, `6h`, `24h` (new default), `7d`, `30d`, `90d`, and `1y` timeframes
+  with previous/next stepping, a date picker to jump to any past day, and a
+  **Live** button, while top stat tiles stay live over WebSocket. Adds
+  server-side `bucketSeconds` downsampling on `/api/v1/devices/{id}/data` and
+  `/api/v1/combined/data`, continuous hourly rollups of completed hours, and
+  `/api/v1/devices/{id}/data/bounds` + `/api/v1/combined/bounds`. Charts
+  handle data gaps, adaptive multi-tick date/time axes, and a 100% SOC cap.
+
+### Security
+
+- Bumped `url` to 2.5.9 (RUSTSEC-2026-0592) and `serde_json` to 1.0.157
+  (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+
 ## [0.5.0-rc.1] - 2026-11-18
 
 ### Added
