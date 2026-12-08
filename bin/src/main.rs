@@ -59,8 +59,8 @@ struct Cli {
     #[arg(long)]
     config_dir: Option<String>,
 
-    /// Days of full-resolution history to keep; older readings are
-    /// downsampled to hourly avg/min/max. 0 disables downsampling.
+    /// Days of full-resolution history to keep before pruning raw rows
+    /// (hourly aggregates are always retained; 0 disables raw pruning).
     #[arg(long, default_value_t = 30)]
     retention_days: u32,
 }
@@ -96,6 +96,7 @@ async fn main() -> Result<()> {
         tx,
         combined_tx: tokio::sync::broadcast::channel(100).0,
         notifier,
+        quick_charge: solar_monitor_api::quick_charge::QuickChargeManager::new(),
         started_at: chrono::Utc::now(),
     });
 
@@ -158,6 +159,10 @@ async fn main() -> Result<()> {
     // Parallel-system combiner (one combined reading per poll round)
     solar_monitor_api::combined::spawn(state.clone());
 
+    // Quick-charge supervisor: restores any expired/interrupted sessions on
+    // startup and every 10s thereafter.
+    solar_monitor_api::quick_charge::spawn(state.clone());
+
     // Auto-start polling for persisted, enabled devices
     {
         let configs = state.store.list_device_configs().await.unwrap_or_default();
@@ -179,26 +184,36 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Periodic downsampling: fold full-resolution rows older than the
-    // retention window into hourly aggregates (runs at startup, then every 6h)
-    if cli.retention_days > 0 {
+    // Periodic hourly rollup + retention pruning: roll up completed hours into
+    // device_data_hourly every hour so long-range charts stay fast, and prune
+    // full-resolution rows older than --retention-days (0 disables pruning).
+    {
         let store = state.store.clone();
         let days = cli.retention_days;
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut ticks: u64 = 0;
             loop {
                 tick.tick().await;
-                match store.downsample_and_prune(days).await {
-                    Ok((0, _)) => {}
-                    Ok((rows, hours)) => tracing::info!(
-                        "downsampled {} readings into {} hourly rows (>{} days old)",
-                        rows,
-                        hours,
-                        days
-                    ),
-                    Err(e) => tracing::warn!("downsampling failed: {}", e),
+                match store.rollup_completed_hours().await {
+                    Ok(0) => {}
+                    Ok(hours) => tracing::info!("rolled up {} completed hour(s)", hours),
+                    Err(e) => tracing::warn!("hourly rollup failed: {}", e),
                 }
+                if days > 0 && ticks.is_multiple_of(6) {
+                    match store.downsample_and_prune(days).await {
+                        Ok((0, _)) => {}
+                        Ok((rows, hours)) => tracing::info!(
+                            "downsampled {} readings into {} hourly rows (>{} days old)",
+                            rows,
+                            hours,
+                            days
+                        ),
+                        Err(e) => tracing::warn!("downsampling failed: {}", e),
+                    }
+                }
+                ticks = ticks.wrapping_add(1);
             }
         });
     }

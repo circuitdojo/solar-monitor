@@ -30,6 +30,7 @@ async fn test_state(_db_path: &str) -> Arc<api::AppState> {
         tx,
         combined_tx: tokio::sync::broadcast::channel(16).0,
         notifier,
+        quick_charge: api::quick_charge::QuickChargeManager::new(),
         started_at: chrono::Utc::now(),
     })
 }
@@ -133,6 +134,7 @@ async fn test_state_with_mock() -> Arc<api::AppState> {
         tx,
         combined_tx: tokio::sync::broadcast::channel(16).0,
         notifier,
+        quick_charge: api::quick_charge::QuickChargeManager::new(),
         started_at: chrono::Utc::now(),
     })
 }
@@ -814,4 +816,351 @@ async fn combined_info_and_history() {
     assert_eq!(arr[0]["metrics"]["pvPowerWatts"], 1500.0);
     assert_eq!(arr[0]["metrics"]["batterySocPercentage"], 81.0);
     assert_eq!(arr[1]["metrics"]["pvPowerWatts"], 1700.0);
+
+    // Combined bounds and bucketed combined range
+    let res = get(&app, "/api/v1/combined/bounds").await;
+    assert!(res.status().is_success());
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let bounds: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(bounds["earliest"].is_string());
+    assert!(bounds["latest"].is_string());
+
+    let res = get(&app, "/api/v1/combined/data?bucketSeconds=300").await;
+    assert!(res.status().is_success());
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let bucketed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(!bucketed.as_array().unwrap().is_empty());
+
+    // start > end rejected
+    let res = get(
+        &app,
+        "/api/v1/devices/inv1/data?start=2026-02-01T00:00:00Z&end=2026-01-01T00:00:00Z",
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn quick_charge_lifecycle_reconcile_and_failure_recovery() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    // Minimal in-memory SettingsAccess exposing the AC-charge settings plus
+    // a configurable fault injector to verify rollback & retry recovery.
+    #[derive(Clone)]
+    struct FakeSettings {
+        values: Arc<Mutex<HashMap<String, String>>>,
+        fail_key: Arc<Mutex<Option<String>>>,
+        /// When true, `fail_key` mutates the backing register BEFORE returning
+        /// an error (simulating a post-write read-back timeout on RS485).
+        mutate_before_fail: Arc<Mutex<bool>>,
+    }
+
+    impl FakeSettings {
+        fn new() -> Self {
+            Self {
+                values: Arc::new(Mutex::new(HashMap::from([
+                    ("ac_charge_enabled".into(), "false".into()),
+                    ("ac_charge_type".into(), "3".into()),
+                    ("ac_charge_window_3".into(), "01:00-04:00".into()),
+                    ("ac_charge_soc_limit".into(), "80".into()),
+                    ("ac_charge_power_percent".into(), "0".into()),
+                    ("ac_charge_current".into(), "45".into()),
+                ]))),
+                fail_key: Arc::new(Mutex::new(None)),
+                mutate_before_fail: Arc::new(Mutex::new(false)),
+            }
+        }
+        fn get(&self, k: &str) -> String {
+            self.values.lock().unwrap().get(k).cloned().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl core::SettingsAccess for FakeSettings {
+        async fn read_settings(&self) -> anyhow::Result<Vec<dto::DeviceSettingDto>> {
+            let m = self.values.lock().unwrap();
+            let toggle = |k: &str| dto::DeviceSettingDto {
+                key: k.into(),
+                label: k.into(),
+                group: "AC charge".into(),
+                confirm: None,
+                setting: dto::SettingValueDto::Toggle {
+                    enabled: m[k] == "true",
+                },
+            };
+            let num = |k: &str| dto::DeviceSettingDto {
+                key: k.into(),
+                label: k.into(),
+                group: "AC charge".into(),
+                confirm: None,
+                setting: dto::SettingValueDto::Number {
+                    value: m[k].parse().unwrap(),
+                    min: 0.0,
+                    max: 140.0,
+                    step: 1.0,
+                    unit: None,
+                },
+            };
+            let choice = |k: &str| dto::DeviceSettingDto {
+                key: k.into(),
+                label: k.into(),
+                group: "AC charge".into(),
+                confirm: None,
+                setting: dto::SettingValueDto::Choice {
+                    value: m[k].parse().unwrap(),
+                    options: vec![0, 1, 2, 3, 4, 5],
+                    labels: None,
+                    unit: None,
+                },
+            };
+            let tw = |k: &str| {
+                let (s, e) = m[k].split_once('-').unwrap();
+                dto::DeviceSettingDto {
+                    key: k.into(),
+                    label: k.into(),
+                    group: "AC charge".into(),
+                    confirm: None,
+                    setting: dto::SettingValueDto::TimeWindow {
+                        start: s.into(),
+                        end: e.into(),
+                    },
+                }
+            };
+            Ok(vec![
+                toggle("ac_charge_enabled"),
+                choice("ac_charge_type"),
+                tw("ac_charge_window_3"),
+                num("ac_charge_soc_limit"),
+                num("ac_charge_power_percent"),
+                num("ac_charge_current"),
+            ])
+        }
+
+        async fn write_setting(
+            &self,
+            key: &str,
+            value: &str,
+        ) -> anyhow::Result<dto::DeviceSettingDto> {
+            {
+                let mut fail = self.fail_key.lock().unwrap();
+                if fail.as_deref() == Some(key) {
+                    if *self.mutate_before_fail.lock().unwrap() {
+                        // Simulate write succeeding on inverter followed by read-back error,
+                        // then clear the fault so the subsequent rollback write can succeed.
+                        self.values.lock().unwrap().insert(key.into(), value.into());
+                        *fail = None;
+                    }
+                    anyhow::bail!("simulated modbus failure on {key}");
+                }
+            }
+            self.values.lock().unwrap().insert(key.into(), value.into());
+            let all = self.read_settings().await?;
+            Ok(all.into_iter().find(|s| s.key == key).unwrap())
+        }
+    }
+
+    struct FakeProto {
+        settings: FakeSettings,
+    }
+    #[async_trait]
+    impl core::DeviceProtocol for FakeProto {
+        fn protocol_name(&self) -> &'static str {
+            "fake-qc"
+        }
+        fn metadata(&self) -> core::ProtocolMetadata {
+            core::ProtocolMetadata {
+                protocol_name: "fake-qc",
+                name: "Fake QC",
+                version: "1.0",
+                description: "test",
+                supported_device_types: &[dto::DeviceType::SolarInverter],
+                capabilities: core::ProtocolCapabilities {
+                    supports_discovery: false,
+                    supports_settings: true,
+                    supports_real_time: false,
+                    max_concurrent_connections: None,
+                },
+            }
+        }
+        fn supported_device_types(&self) -> Vec<dto::DeviceType> {
+            vec![dto::DeviceType::SolarInverter]
+        }
+        async fn discover_devices(
+            &self,
+            _: &core::ScanConfig,
+        ) -> anyhow::Result<Vec<core::DiscoveredDevice>> {
+            Ok(vec![])
+        }
+        async fn connect(
+            &self,
+            _: &core::DeviceConfig,
+        ) -> anyhow::Result<Box<dyn core::DeviceConnection>> {
+            anyhow::bail!("unused")
+        }
+        async fn settings(
+            &self,
+            _: &core::DeviceConfig,
+        ) -> anyhow::Result<Option<Box<dyn core::SettingsAccess>>> {
+            Ok(Some(Box::new(self.settings.clone())))
+        }
+    }
+
+    let fake_settings = FakeSettings::new();
+    let mut reg = core::ProtocolRegistry::new();
+    reg.register_protocol(Arc::new(FakeProto {
+        settings: fake_settings.clone(),
+    }));
+    let store = Arc::new(
+        solar_monitor_storage::DataStore::new(":memory:")
+            .await
+            .unwrap(),
+    );
+    let (tx, _rx) = tokio::sync::broadcast::channel::<contracts::DeviceData>(16);
+    let notifier = solar_monitor_notify::Notifier::new(store.clone())
+        .await
+        .unwrap();
+    let state = Arc::new(api::AppState {
+        registry: Arc::new(reg),
+        store: store.clone(),
+        tasks: tokio::sync::Mutex::new(HashMap::new()),
+        devices: tokio::sync::Mutex::new(HashMap::new()),
+        tx,
+        combined_tx: tokio::sync::broadcast::channel(16).0,
+        notifier,
+        quick_charge: api::quick_charge::QuickChargeManager::new(),
+        started_at: chrono::Utc::now(),
+    });
+    let app = api::router(state.clone());
+
+    let id = create_device(
+        &app,
+        json!({
+            "name": "InvQC",
+            "deviceType": "solarInverter",
+            "protocolName": "fake-qc",
+            "enabled": false,
+            "pollIntervalSeconds": 10,
+            "connectionParams": {}
+        }),
+    )
+    .await;
+
+    // Invalid duration rejected
+    let res = post_json(
+        &app,
+        &format!("/api/v1/devices/{id}/quick-charge"),
+        json!({ "durationMinutes": 2 }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Zero AC charge current limit is rejected cleanly before writing anything
+    fake_settings
+        .values
+        .lock()
+        .unwrap()
+        .insert("ac_charge_current".into(), "0".into());
+    let res = post_json(
+        &app,
+        &format!("/api/v1/devices/{id}/quick-charge"),
+        json!({ "durationMinutes": 60 }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    fake_settings
+        .values
+        .lock()
+        .unwrap()
+        .insert("ac_charge_current".into(), "45".into());
+
+    // Mid-write read-back failure (register mutated before error) must roll back
+    // the failing key itself too, not leave AC charging enabled.
+    *fake_settings.mutate_before_fail.lock().unwrap() = true;
+    *fake_settings.fail_key.lock().unwrap() = Some("ac_charge_enabled".into());
+    let res = post_json(
+        &app,
+        &format!("/api/v1/devices/{id}/quick-charge"),
+        json!({ "durationMinutes": 60 }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fake_settings.get("ac_charge_enabled"), "false");
+    assert_eq!(fake_settings.get("ac_charge_type"), "3");
+    assert_eq!(fake_settings.get("ac_charge_window_3"), "01:00-04:00");
+    assert_eq!(fake_settings.get("ac_charge_soc_limit"), "80");
+    assert_eq!(fake_settings.get("ac_charge_power_percent"), "0");
+    assert!(store.get_quick_charge_session(&id).await.unwrap().is_none());
+    *fake_settings.mutate_before_fail.lock().unwrap() = false;
+    *fake_settings.fail_key.lock().unwrap() = None;
+
+    // Normal start applies overrides without touching ac_charge_current
+    let res = post_json(
+        &app,
+        &format!("/api/v1/devices/{id}/quick-charge"),
+        json!({ "durationMinutes": 30 }),
+    )
+    .await;
+    assert!(res.status().is_success());
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["active"], true);
+    assert_eq!(status["durationMinutes"], 30);
+    assert_eq!(fake_settings.get("ac_charge_enabled"), "true");
+    assert_eq!(fake_settings.get("ac_charge_type"), "1");
+    assert_eq!(fake_settings.get("ac_charge_window_3"), "00:00-23:59");
+    assert_eq!(fake_settings.get("ac_charge_soc_limit"), "100");
+    assert_eq!(fake_settings.get("ac_charge_power_percent"), "100");
+    assert_eq!(fake_settings.get("ac_charge_current"), "45");
+
+    // Starting again while active returns 409 Conflict (snapshot protected)
+    let res = post_json(
+        &app,
+        &format!("/api/v1/devices/{id}/quick-charge"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+
+    // List active sessions includes this device
+    let res = get(&app, "/api/v1/quick-charge").await;
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Stop restores all original settings
+    let res = delete(&app, &format!("/api/v1/devices/{id}/quick-charge")).await;
+    assert!(res.status().is_success());
+    assert_eq!(fake_settings.get("ac_charge_enabled"), "false");
+    assert_eq!(fake_settings.get("ac_charge_type"), "3");
+    assert_eq!(fake_settings.get("ac_charge_window_3"), "01:00-04:00");
+    assert_eq!(fake_settings.get("ac_charge_soc_limit"), "80");
+    assert_eq!(fake_settings.get("ac_charge_power_percent"), "0");
+    assert_eq!(fake_settings.get("ac_charge_current"), "45");
+
+    // Start again, backdate ends_at so it's expired, simulate transient error on
+    // first reconcile, then verify second reconcile finishes restoring.
+    let res = post_json(
+        &app,
+        &format!("/api/v1/devices/{id}/quick-charge"),
+        json!({ "durationMinutes": 60 }),
+    )
+    .await;
+    assert!(res.status().is_success());
+    let mut sess = store.get_quick_charge_session(&id).await.unwrap().unwrap();
+    sess.ends_at = chrono::Utc::now() - chrono::Duration::seconds(5);
+    store.upsert_quick_charge_session(&sess).await.unwrap();
+
+    *fake_settings.fail_key.lock().unwrap() = Some("ac_charge_type".into());
+    api::quick_charge::reconcile_due(&state).await;
+    let stuck = store.get_quick_charge_session(&id).await.unwrap().unwrap();
+    assert!(stuck.restoring);
+    assert!(stuck.last_error.is_some());
+
+    *fake_settings.fail_key.lock().unwrap() = None;
+    api::quick_charge::reconcile_due(&state).await;
+    assert!(store.get_quick_charge_session(&id).await.unwrap().is_none());
+    assert_eq!(fake_settings.get("ac_charge_enabled"), "false");
+    assert_eq!(fake_settings.get("ac_charge_type"), "3");
+    assert_eq!(fake_settings.get("ac_charge_window_3"), "01:00-04:00");
 }

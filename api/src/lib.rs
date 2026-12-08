@@ -15,6 +15,7 @@ use solar_monitor_core as core;
 use tokio::sync::broadcast;
 
 pub mod combined;
+pub mod quick_charge;
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -27,7 +28,19 @@ struct HealthResponse {
 pub enum ApiError {
     BadRequest(String),
     NotFound(String),
+    Conflict(String),
     Internal(String),
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApiError::BadRequest(m)
+            | ApiError::NotFound(m)
+            | ApiError::Conflict(m)
+            | ApiError::Internal(m) => f.write_str(m),
+        }
+    }
 }
 
 impl From<anyhow::Error> for ApiError {
@@ -41,6 +54,7 @@ impl IntoResponse for ApiError {
         let (status, message) = match self {
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
+            ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
             ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         };
         let body = contracts::ErrorResponseDto {
@@ -64,6 +78,7 @@ pub struct AppState {
     /// so storage and notifications only ever see real devices.
     pub combined_tx: broadcast::Sender<contracts::DeviceData>,
     pub notifier: Arc<solar_monitor_notify::Notifier>,
+    pub quick_charge: quick_charge::QuickChargeManager,
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -86,13 +101,25 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/devices/{id}/settings/{key}",
             axum::routing::put(write_device_setting),
         )
+        .route("/api/v1/quick-charge", get(list_quick_charge))
+        .route(
+            "/api/v1/devices/{id}/quick-charge",
+            get(get_quick_charge)
+                .post(start_quick_charge)
+                .delete(stop_quick_charge),
+        )
         .route("/api/v1/devices/{id}/data", get(get_device_data_range))
+        .route(
+            "/api/v1/devices/{id}/data/bounds",
+            get(get_device_data_bounds),
+        )
         .route("/api/v1/devices/{id}/data/latest", get(get_latest_data))
         .route("/api/v1/devices/export", get(export_devices))
         .route("/api/v1/devices/import", post(import_devices))
         .route("/api/v1/data/dashboard", get(dashboard_data))
         .route("/api/v1/combined", get(combined_info))
         .route("/api/v1/combined/data", get(get_combined_data_range))
+        .route("/api/v1/combined/bounds", get(get_combined_data_bounds))
         .route(
             "/api/v1/notifications/channels",
             get(list_notification_channels).post(upsert_notification_channel),
@@ -377,6 +404,7 @@ async fn remove_device(
     }
     // Remove from in-memory registry
     state.devices.lock().await.remove(&id);
+    let _ = state.store.delete_quick_charge_session(&id).await;
     let _ = state.store.delete_device_config(&id).await;
     Ok(Json(serde_json::json!({"status": "removed", "id": id })))
 }
@@ -638,12 +666,67 @@ async fn write_device_setting(
     Ok(Json(setting))
 }
 
+async fn list_quick_charge(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+) -> ApiResult<Json<Vec<contracts::QuickChargeStatusDto>>> {
+    let sessions = state
+        .store
+        .list_quick_charge_sessions()
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(
+        sessions
+            .into_iter()
+            .map(quick_charge::session_to_dto)
+            .collect(),
+    ))
+}
+
+async fn get_quick_charge(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<Json<contracts::QuickChargeStatusDto>> {
+    state
+        .store
+        .get_device_config(&id)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+        .ok_or_else(|| ApiError::NotFound("device not found".into()))?;
+    let dto = state
+        .store
+        .get_quick_charge_session(&id)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+        .map(quick_charge::session_to_dto)
+        .unwrap_or_else(|| quick_charge::inactive_dto(id));
+    Ok(Json(dto))
+}
+
+async fn start_quick_charge(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Option<Json<contracts::StartQuickChargeRequestDto>>,
+) -> ApiResult<Json<contracts::QuickChargeStatusDto>> {
+    let duration = body.and_then(|Json(b)| b.duration_minutes);
+    let status = quick_charge::start(&state, &id, duration).await?;
+    Ok(Json(status))
+}
+
+async fn stop_quick_charge(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<Json<contracts::QuickChargeStatusDto>> {
+    let status = quick_charge::stop(&state, &id).await?;
+    Ok(Json(status))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RangeQuery {
     start: Option<String>,
     end: Option<String>,
     limit: Option<u32>,
+    bucket_seconds: Option<u32>,
 }
 
 /// `[start, end]` from a range query; defaults to the last hour.
@@ -664,6 +747,9 @@ fn parse_range(
         .transpose()
         .map_err(|_| ApiError::BadRequest("invalid start timestamp".into()))?
         .unwrap_or_else(|| end - chrono::Duration::hours(1));
+    if start > end {
+        return Err(ApiError::BadRequest("start must not be after end".into()));
+    }
     Ok((start, end))
 }
 
@@ -675,10 +761,22 @@ async fn get_device_data_range(
     let (start, end) = parse_range(&q)?;
     let data = state
         .store
-        .get_device_data_range(&id, start, end, q.limit)
+        .get_device_data_range_bucketed(&id, start, end, q.limit, q.bucket_seconds)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(data))
+}
+
+async fn get_device_data_bounds(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<Json<contracts::DataBoundsDto>> {
+    let (earliest, latest) = state
+        .store
+        .get_device_data_bounds(&id)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(contracts::DataBoundsDto { earliest, latest }))
 }
 
 async fn combined_info(
@@ -717,7 +815,7 @@ async fn get_combined_data_range(
         rows.extend(
             state
                 .store
-                .get_device_data_range(id, start, end, q.limit)
+                .get_device_data_range_bucketed(id, start, end, q.limit, q.bucket_seconds)
                 .await
                 .map_err(|e| ApiError::Internal(e.to_string()))?,
         );
@@ -726,6 +824,41 @@ async fn get_combined_data_range(
     let mut acc = combined::CombinedAccumulator::default();
     let out: Vec<_> = rows.into_iter().filter_map(|d| acc.push(d, &sys)).collect();
     Ok(Json(out))
+}
+
+async fn get_combined_data_bounds(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+) -> ApiResult<Json<contracts::DataBoundsDto>> {
+    let sys = combined::resolve(&*state.devices.lock().await, &state.registry)
+        .map_err(ApiError::BadRequest)?;
+    // Combined readings exist only where all members have overlapping data:
+    // earliest overlap is max(member earliest), latest is min(member latest).
+    let mut earliest: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut latest: Option<chrono::DateTime<chrono::Utc>> = None;
+    for id in sys.poll_secs.keys() {
+        let (lo, hi) = state
+            .store
+            .get_device_data_bounds(id)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let (Some(lo), Some(hi)) = (lo, hi) else {
+            return Ok(Json(contracts::DataBoundsDto {
+                earliest: None,
+                latest: None,
+            }));
+        };
+        earliest = Some(earliest.map_or(lo, |cur| cur.max(lo)));
+        latest = Some(latest.map_or(hi, |cur| cur.min(hi)));
+    }
+    if let (Some(e), Some(l)) = (earliest, latest)
+        && e > l
+    {
+        return Ok(Json(contracts::DataBoundsDto {
+            earliest: None,
+            latest: None,
+        }));
+    }
+    Ok(Json(contracts::DataBoundsDto { earliest, latest }))
 }
 
 async fn dashboard_data(

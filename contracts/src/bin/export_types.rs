@@ -64,6 +64,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     out.push_str(&ts::export::<DeviceSettingDto>(&conf)?);
     out.push_str("\n\n");
     out.push_str(&ts::export::<WriteSettingRequestDto>(&conf)?);
+    out.push_str("\n\n");
+    out.push_str(&ts::export::<DataBoundsDto>(&conf)?);
+    out.push_str("\n\n");
+    out.push_str(&ts::export::<StartQuickChargeRequestDto>(&conf)?);
+    out.push_str("\n\n");
+    out.push_str(&ts::export::<QuickChargeStatusDto>(&conf)?);
 
     let path = out_dir.join("index.ts");
     fs::write(&path, out)?;

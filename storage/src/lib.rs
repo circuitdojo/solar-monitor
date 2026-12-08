@@ -1,11 +1,23 @@
 //! SQLite storage implementation for universal device data
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, DurationRound, Utc};
 use contracts::{DeviceData, DeviceMetrics, DeviceStatus, DeviceType, HealthStatus};
 use solar_monitor_core::DeviceConfig;
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqlitePoolOptions;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub struct QuickChargeSession {
+    pub device_id: String,
+    pub started_at: DateTime<Utc>,
+    pub ends_at: DateTime<Utc>,
+    pub duration_minutes: u32,
+    pub previous_settings: HashMap<String, String>,
+    pub restoring: bool,
+    pub last_error: Option<String>,
+}
 
 pub struct DataStore {
     pool: SqlitePool,
@@ -92,12 +104,149 @@ impl DataStore {
         end_time: DateTime<Utc>,
         limit: Option<u32>,
     ) -> Result<Vec<DeviceData>> {
-        let limit = limit.unwrap_or(1000).min(10_000) as usize;
+        self.get_device_data_range_bucketed(device_id, start_time, end_time, limit, None)
+            .await
+    }
 
-        let raw = sqlx::query(
+    /// Range query with optional server-side time bucketing (`bucket_seconds`).
+    ///
+    /// - `None` or `Some(0)`: full-resolution rows from `device_data` plus
+    ///   pruned hourly rows from `device_data_hourly` strictly before the
+    ///   earliest raw hour in range.
+    /// - `Some(b)` with `b < 3600`: one representative raw sample per `b`-second
+    ///   epoch bucket (via covering-index `GROUP BY`), plus pruned hourly rows
+    ///   strictly earlier than the raw coverage.
+    /// - `Some(b)` with `b >= 3600`: reads `device_data_hourly` (re-aggregating
+    ///   hourly averages into `b`-second buckets when `b > 3600`) plus any
+    ///   uncovered raw hours (e.g. the current in-progress hour).
+    ///
+    /// Bucketed points carry epoch-aligned timestamps (`floor(ts / b) * b`) so
+    /// parallel inverters line up on identical timestamps for combined history.
+    pub async fn get_device_data_range_bucketed(
+        &self,
+        device_id: &str,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+        limit: Option<u32>,
+        bucket_seconds: Option<u32>,
+    ) -> Result<Vec<DeviceData>> {
+        let limit = limit.unwrap_or(1000).min(10_000) as usize;
+        let bucket_secs = bucket_seconds
+            .filter(|&b| b > 0)
+            .map(|b| b.min(7 * 86_400) as i64);
+
+        match bucket_secs {
+            None => {
+                let raw = sqlx::query(
+                    r#"
+                    SELECT * FROM device_data
+                    WHERE device_id = ? AND timestamp BETWEEN ? AND ?
+                    ORDER BY timestamp ASC
+                    LIMIT ?
+                    "#,
+                )
+                .bind(device_id)
+                .bind(start_time)
+                .bind(end_time)
+                .bind(limit as i64)
+                .fetch_all(&self.pool)
+                .await?;
+                let raw_points: Vec<DeviceData> = raw.into_iter().map(row_to_device_data).collect();
+
+                let mut out = self
+                    .fetch_hourly_before_raw(device_id, start_time, end_time, &raw_points, limit)
+                    .await?;
+                out.extend(raw_points);
+                out.sort_by_key(|d| d.timestamp);
+                out.truncate(limit);
+                Ok(out)
+            }
+            Some(b) if b < 3600 => {
+                let raw_points = self
+                    .fetch_raw_bucketed(device_id, start_time, end_time, b, limit)
+                    .await?;
+                let mut out = self
+                    .fetch_hourly_before_raw(device_id, start_time, end_time, &raw_points, limit)
+                    .await?;
+                out.extend(raw_points);
+                out.sort_by_key(|d| d.timestamp);
+                out.truncate(limit);
+                Ok(out)
+            }
+            Some(b) => {
+                self.fetch_coarse_bucketed(device_id, start_time, end_time, b, limit)
+                    .await
+            }
+        }
+    }
+
+    async fn fetch_hourly_before_raw(
+        &self,
+        device_id: &str,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+        raw_points: &[DeviceData],
+        limit: usize,
+    ) -> Result<Vec<DeviceData>> {
+        let rows = if let Some(first_raw) = raw_points.first() {
+            let cutoff = align_bucket(first_raw.timestamp, 3600);
+            if cutoff <= start_time {
+                return Ok(Vec::new());
+            }
+            sqlx::query(
+                r#"
+                SELECT device_id, hour_start, device_type, metrics_avg
+                FROM device_data_hourly
+                WHERE device_id = ? AND hour_start >= ? AND hour_start < ?
+                ORDER BY hour_start ASC
+                LIMIT ?
+                "#,
+            )
+            .bind(device_id)
+            .bind(start_time)
+            .bind(cutoff)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT device_id, hour_start, device_type, metrics_avg
+                FROM device_data_hourly
+                WHERE device_id = ? AND hour_start BETWEEN ? AND ?
+                ORDER BY hour_start ASC
+                LIMIT ?
+                "#,
+            )
+            .bind(device_id)
+            .bind(start_time)
+            .bind(end_time)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        Ok(rows.into_iter().map(hourly_row_to_device_data).collect())
+    }
+
+    async fn fetch_raw_bucketed(
+        &self,
+        device_id: &str,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+        bucket_secs: i64,
+        limit: usize,
+    ) -> Result<Vec<DeviceData>> {
+        // Inner subquery hits the covering index idx_device_data_device_time
+        // (device_id, timestamp, id) without touching JSON table pages.
+        let rows = sqlx::query(
             r#"
             SELECT * FROM device_data
-            WHERE device_id = ? AND timestamp BETWEEN ? AND ?
+            WHERE id IN (
+                SELECT MAX(id) FROM device_data
+                WHERE device_id = ? AND timestamp BETWEEN ? AND ?
+                GROUP BY (CAST(strftime('%s', timestamp) AS INTEGER) / ?)
+            )
             ORDER BY timestamp ASC
             LIMIT ?
             "#,
@@ -105,51 +254,287 @@ impl DataStore {
         .bind(device_id)
         .bind(start_time)
         .bind(end_time)
+        .bind(bucket_secs)
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
 
-        let hourly = sqlx::query(
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let mut d = row_to_device_data(r);
+                let aligned = align_bucket(d.timestamp, bucket_secs);
+                d.timestamp = aligned;
+                d.status.last_seen = aligned;
+                d
+            })
+            .collect())
+    }
+
+    async fn fetch_coarse_bucketed(
+        &self,
+        device_id: &str,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+        bucket_secs: i64,
+        limit: usize,
+    ) -> Result<Vec<DeviceData>> {
+        use sqlx::Row;
+
+        let hourly_rows = sqlx::query(
             r#"
             SELECT device_id, hour_start, device_type, metrics_avg
             FROM device_data_hourly
             WHERE device_id = ? AND hour_start BETWEEN ? AND ?
             ORDER BY hour_start ASC
-            LIMIT ?
             "#,
         )
         .bind(device_id)
         .bind(start_time)
         .bind(end_time)
-        .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
 
-        use sqlx::Row;
-        let mut out: Vec<DeviceData> = hourly
-            .into_iter()
-            .map(|r| {
-                let timestamp: DateTime<Utc> = r.get("hour_start");
+        let mut covered_hours: HashSet<DateTime<Utc>> = HashSet::with_capacity(hourly_rows.len());
+        let mut first_hourly: Option<DateTime<Utc>> = None;
+        let mut last_hourly: Option<DateTime<Utc>> = None;
+        let mut by_bucket: BTreeMap<DateTime<Utc>, DeviceData> = BTreeMap::new();
+
+        if bucket_secs == 3600 {
+            for r in hourly_rows {
+                let d = hourly_row_to_device_data(r);
+                covered_hours.insert(d.timestamp);
+                first_hourly.get_or_insert(d.timestamp);
+                last_hourly = Some(d.timestamp);
+                by_bucket.insert(d.timestamp, d);
+            }
+        } else {
+            // Group hourly JSON payloads into multi-hour buckets and average them.
+            let mut grouped: BTreeMap<DateTime<Utc>, (String, Vec<serde_json::Value>)> =
+                BTreeMap::new();
+            for r in hourly_rows {
+                let hour_start: DateTime<Utc> = r.get("hour_start");
+                let dtype: String = r.get("device_type");
                 let metrics_json: String = r.get("metrics_avg");
-                DeviceData {
-                    device_id: r.get("device_id"),
-                    timestamp,
-                    device_type: str_to_device_type(&r.get::<String, _>("device_type")),
-                    metrics: serde_json::from_str(&metrics_json).unwrap_or_default(),
-                    status: DeviceStatus {
-                        is_connected: true,
-                        last_seen: timestamp,
-                        health: HealthStatus::Healthy,
-                        error_message: None,
-                    },
-                    raw_data: None,
+                covered_hours.insert(hour_start);
+                first_hourly.get_or_insert(hour_start);
+                last_hourly = Some(hour_start);
+                let b_ts = align_bucket(hour_start, bucket_secs);
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&metrics_json) {
+                    grouped
+                        .entry(b_ts)
+                        .or_insert_with(|| (dtype, Vec::new()))
+                        .1
+                        .push(val);
                 }
-            })
-            .collect();
-        out.extend(raw.into_iter().map(row_to_device_data));
-        out.sort_by_key(|d| d.timestamp);
+            }
+            for (b_ts, (dtype, vals)) in grouped {
+                let (avg, _, _) = aggregate_json(&vals);
+                let metrics: DeviceMetrics = serde_json::from_value(avg).unwrap_or_default();
+                by_bucket.insert(
+                    b_ts,
+                    DeviceData {
+                        device_id: device_id.to_string(),
+                        timestamp: b_ts,
+                        device_type: str_to_device_type(&dtype),
+                        metrics,
+                        status: DeviceStatus {
+                            is_connected: true,
+                            last_seen: b_ts,
+                            health: HealthStatus::Healthy,
+                            error_message: None,
+                        },
+                        raw_data: None,
+                    },
+                );
+            }
+        }
+
+        // Fill any portions not yet rolled up into device_data_hourly
+        // (e.g. the current in-progress hour, or before first rollup runs).
+        let mut raw_fill = Vec::new();
+        if let (Some(first_h), Some(last_h)) = (first_hourly, last_hourly) {
+            if first_h > start_time {
+                let head_end = first_h - chrono::Duration::nanoseconds(1);
+                if head_end >= start_time {
+                    raw_fill.extend(
+                        self.fetch_raw_bucketed(
+                            device_id,
+                            start_time,
+                            head_end,
+                            bucket_secs,
+                            limit,
+                        )
+                        .await?,
+                    );
+                }
+            }
+            let tail_start = (last_h + chrono::Duration::hours(1)).max(start_time);
+            if tail_start <= end_time {
+                raw_fill.extend(
+                    self.fetch_raw_bucketed(device_id, tail_start, end_time, bucket_secs, limit)
+                        .await?,
+                );
+            }
+        } else {
+            raw_fill.extend(
+                self.fetch_raw_bucketed(device_id, start_time, end_time, bucket_secs, limit)
+                    .await?,
+            );
+        }
+
+        for d in raw_fill {
+            let h = align_bucket(d.timestamp, 3600);
+            if !covered_hours.contains(&h) {
+                by_bucket.entry(d.timestamp).or_insert(d);
+            }
+        }
+
+        let mut out: Vec<DeviceData> = by_bucket.into_values().collect();
         out.truncate(limit);
         Ok(out)
+    }
+
+    /// Earliest and latest stored timestamps for a device across both
+    /// `device_data` and `device_data_hourly`.
+    pub async fn get_device_data_bounds(
+        &self,
+        device_id: &str,
+    ) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
+        use sqlx::Row;
+
+        let raw = sqlx::query(
+            r#"
+            SELECT
+                (SELECT timestamp FROM device_data WHERE device_id = ? ORDER BY timestamp ASC LIMIT 1) AS lo,
+                (SELECT timestamp FROM device_data WHERE device_id = ? ORDER BY timestamp DESC LIMIT 1) AS hi
+            "#,
+        )
+        .bind(device_id)
+        .bind(device_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let raw_lo: Option<DateTime<Utc>> = raw.get("lo");
+        let raw_hi: Option<DateTime<Utc>> = raw.get("hi");
+
+        let hourly = sqlx::query(
+            r#"
+            SELECT
+                (SELECT hour_start FROM device_data_hourly WHERE device_id = ? ORDER BY hour_start ASC LIMIT 1) AS lo,
+                (SELECT hour_start FROM device_data_hourly WHERE device_id = ? ORDER BY hour_start DESC LIMIT 1) AS hi
+            "#,
+        )
+        .bind(device_id)
+        .bind(device_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let hourly_lo: Option<DateTime<Utc>> = hourly.get("lo");
+        let hourly_hi: Option<DateTime<Utc>> = hourly.get("hi");
+
+        let earliest = match (raw_lo, hourly_lo) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let latest = match (raw_hi, hourly_hi) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        Ok((earliest, latest))
+    }
+
+    /// Roll up completed hours (strictly before the current UTC hour) from
+    /// `device_data` into `device_data_hourly` without deleting raw rows, so
+    /// long-range chart queries (30d/90d/1y) stay fast while full-resolution
+    /// rows remain intact for the retention window.
+    pub async fn rollup_completed_hours(&self) -> Result<u64> {
+        use sqlx::Row;
+
+        let current_hour = Utc::now().duration_trunc(chrono::Duration::hours(1))?;
+        let device_rows =
+            sqlx::query("SELECT DISTINCT device_id FROM device_data WHERE timestamp < ?")
+                .bind(current_hour)
+                .fetch_all(&self.pool)
+                .await?;
+
+        let mut hours_written = 0u64;
+        for dr in device_rows {
+            let device_id: String = dr.get("device_id");
+            let last_hourly: Option<DateTime<Utc>> = sqlx::query(
+                "SELECT hour_start FROM device_data_hourly WHERE device_id = ? ORDER BY hour_start DESC LIMIT 1",
+            )
+            .bind(&device_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|r| r.get("hour_start"));
+
+            let mut scan_from = last_hourly.map(|h| h + chrono::Duration::hours(1));
+            loop {
+                let next = if let Some(from) = scan_from {
+                    sqlx::query(
+                        "SELECT timestamp, device_type FROM device_data
+                         WHERE device_id = ? AND timestamp >= ? AND timestamp < ?
+                         ORDER BY timestamp ASC LIMIT 1",
+                    )
+                    .bind(&device_id)
+                    .bind(from)
+                    .bind(current_hour)
+                    .fetch_optional(&self.pool)
+                    .await?
+                } else {
+                    sqlx::query(
+                        "SELECT timestamp, device_type FROM device_data
+                         WHERE device_id = ? AND timestamp < ?
+                         ORDER BY timestamp ASC LIMIT 1",
+                    )
+                    .bind(&device_id)
+                    .bind(current_hour)
+                    .fetch_optional(&self.pool)
+                    .await?
+                };
+                let Some(r) = next else { break };
+                let ts: DateTime<Utc> = r.get("timestamp");
+                let device_type: String = r.get("device_type");
+                let hour_start = ts.duration_trunc(chrono::Duration::hours(1))?;
+                let hour_end = hour_start + chrono::Duration::hours(1);
+
+                let samples = sqlx::query(
+                    "SELECT metrics FROM device_data
+                     WHERE device_id = ? AND timestamp >= ? AND timestamp < ?",
+                )
+                .bind(&device_id)
+                .bind(hour_start)
+                .bind(hour_end)
+                .fetch_all(&self.pool)
+                .await?;
+                let values: Vec<serde_json::Value> = samples
+                    .iter()
+                    .filter_map(|r| serde_json::from_str(&r.get::<String, _>("metrics")).ok())
+                    .collect();
+                let count = values.len() as i64;
+                let (avg, min, max) = aggregate_json(&values);
+
+                sqlx::query(
+                    r#"
+                    INSERT OR REPLACE INTO device_data_hourly
+                        (device_id, hour_start, device_type, metrics_avg, metrics_min, metrics_max, sample_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    "#,
+                )
+                .bind(&device_id)
+                .bind(hour_start)
+                .bind(&device_type)
+                .bind(serde_json::to_string(&avg)?)
+                .bind(serde_json::to_string(&min)?)
+                .bind(serde_json::to_string(&max)?)
+                .bind(count)
+                .execute(&self.pool)
+                .await?;
+
+                hours_written += 1;
+                scan_from = Some(hour_end);
+            }
+        }
+        Ok(hours_written)
     }
 
     /// Fold full-resolution rows older than `keep_full_days` into hourly
@@ -157,7 +542,6 @@ impl DataStore {
     /// (entirely before the hour-aligned cutoff) are touched. Returns
     /// (raw rows pruned, hourly rows written).
     pub async fn downsample_and_prune(&self, keep_full_days: u32) -> Result<(u64, u64)> {
-        use chrono::DurationRound;
         use sqlx::Row;
 
         let cutoff = (Utc::now() - chrono::Duration::days(keep_full_days as i64))
@@ -549,6 +933,100 @@ impl DataStore {
             })
             .collect())
     }
+
+    // Quick charge sessions
+
+    pub async fn upsert_quick_charge_session(&self, s: &QuickChargeSession) -> Result<()> {
+        let prev_json = serde_json::to_string(&s.previous_settings)?;
+        sqlx::query(
+            r#"
+            INSERT INTO quick_charge_sessions
+                (device_id, started_at, ends_at, duration_minutes, previous_settings, restoring, last_error)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(device_id) DO UPDATE SET
+                started_at=excluded.started_at,
+                ends_at=excluded.ends_at,
+                duration_minutes=excluded.duration_minutes,
+                previous_settings=excluded.previous_settings,
+                restoring=excluded.restoring,
+                last_error=excluded.last_error
+            "#,
+        )
+        .bind(&s.device_id)
+        .bind(s.started_at)
+        .bind(s.ends_at)
+        .bind(s.duration_minutes as i64)
+        .bind(&prev_json)
+        .bind(s.restoring as i32)
+        .bind(&s.last_error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_quick_charge_session(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<QuickChargeSession>> {
+        let row = sqlx::query("SELECT * FROM quick_charge_sessions WHERE device_id = ?")
+            .bind(device_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(row_to_quick_charge_session).transpose()
+    }
+
+    pub async fn list_quick_charge_sessions(&self) -> Result<Vec<QuickChargeSession>> {
+        let rows = sqlx::query("SELECT * FROM quick_charge_sessions ORDER BY started_at ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter().map(row_to_quick_charge_session).collect()
+    }
+
+    pub async fn delete_quick_charge_session(&self, device_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM quick_charge_sessions WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+fn align_bucket(ts: DateTime<Utc>, bucket_secs: i64) -> DateTime<Utc> {
+    let secs = ts.timestamp().div_euclid(bucket_secs) * bucket_secs;
+    DateTime::from_timestamp(secs, 0).unwrap_or(ts)
+}
+
+fn hourly_row_to_device_data(r: sqlx::sqlite::SqliteRow) -> DeviceData {
+    use sqlx::Row;
+    let timestamp: DateTime<Utc> = r.get("hour_start");
+    let metrics_json: String = r.get("metrics_avg");
+    DeviceData {
+        device_id: r.get("device_id"),
+        timestamp,
+        device_type: str_to_device_type(&r.get::<String, _>("device_type")),
+        metrics: serde_json::from_str(&metrics_json).unwrap_or_default(),
+        status: DeviceStatus {
+            is_connected: true,
+            last_seen: timestamp,
+            health: HealthStatus::Healthy,
+            error_message: None,
+        },
+        raw_data: None,
+    }
+}
+
+fn row_to_quick_charge_session(r: sqlx::sqlite::SqliteRow) -> Result<QuickChargeSession> {
+    use sqlx::Row;
+    let prev_json: String = r.get("previous_settings");
+    Ok(QuickChargeSession {
+        device_id: r.get("device_id"),
+        started_at: r.get("started_at"),
+        ends_at: r.get("ends_at"),
+        duration_minutes: r.get::<i64, _>("duration_minutes") as u32,
+        previous_settings: serde_json::from_str(&prev_json)?,
+        restoring: r.get::<i64, _>("restoring") != 0,
+        last_error: r.get("last_error"),
+    })
 }
 
 /// Store serde-renamed enums as their bare JSON string (e.g. "gridState").

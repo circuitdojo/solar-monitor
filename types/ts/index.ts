@@ -55,3 +55,9 @@ export type SettingValueDto = { kind: "number"; value: number; min: number; max:
 export type DeviceSettingDto = { key: string; label: string; group: string; confirm: string | null; setting: SettingValueDto }
 
 export type WriteSettingRequestDto = { value: string }
+
+export type DataBoundsDto = { earliest: string | null; latest: string | null }
+
+export type StartQuickChargeRequestDto = { durationMinutes: number | null }
+
+export type QuickChargeStatusDto = { deviceId: string; active: boolean; startedAt: string | null; endsAt: string | null; durationMinutes: number | null; restoring: boolean; lastError: string | null }
