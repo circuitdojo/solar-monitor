@@ -1074,6 +1074,26 @@ async fn quick_charge_lifecycle_reconcile_and_failure_recovery() {
         .unwrap()
         .insert("ac_charge_current".into(), "45".into());
 
+    // Non-mutating write failure (e.g. Modbus exception rejecting a register):
+    // rollback must see the failing key is still at its original value, avoid
+    // rewriting it, restore earlier keys, and NOT leave a stuck restoring session.
+    *fake_settings.mutate_before_fail.lock().unwrap() = false;
+    *fake_settings.fail_key.lock().unwrap() = Some("ac_charge_type".into());
+    let res = post_json(
+        &app,
+        &format!("/api/v1/devices/{id}/quick-charge"),
+        json!({ "durationMinutes": 60 }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fake_settings.get("ac_charge_enabled"), "false");
+    assert_eq!(fake_settings.get("ac_charge_type"), "3");
+    assert_eq!(fake_settings.get("ac_charge_window_3"), "01:00-04:00");
+    assert_eq!(fake_settings.get("ac_charge_soc_limit"), "80");
+    assert_eq!(fake_settings.get("ac_charge_power_percent"), "0");
+    assert!(store.get_quick_charge_session(&id).await.unwrap().is_none());
+    *fake_settings.fail_key.lock().unwrap() = None;
+
     // Mid-write read-back failure (register mutated before error) must roll back
     // the failing key itself too, not leave AC charging enabled.
     *fake_settings.mutate_before_fail.lock().unwrap() = true;
@@ -1163,4 +1183,23 @@ async fn quick_charge_lifecycle_reconcile_and_failure_recovery() {
     assert_eq!(fake_settings.get("ac_charge_enabled"), "false");
     assert_eq!(fake_settings.get("ac_charge_type"), "3");
     assert_eq!(fake_settings.get("ac_charge_window_3"), "01:00-04:00");
+
+    // Keys already at the Quick Charge target (e.g. ac_charge_soc_limit = 100)
+    // must be skipped on both start and restore.
+    fake_settings
+        .values
+        .lock()
+        .unwrap()
+        .insert("ac_charge_soc_limit".into(), "100".into());
+    *fake_settings.fail_key.lock().unwrap() = Some("ac_charge_soc_limit".into());
+    let res = post_json(
+        &app,
+        &format!("/api/v1/devices/{id}/quick-charge"),
+        json!({ "durationMinutes": 30 }),
+    )
+    .await;
+    assert!(res.status().is_success());
+    let res = delete(&app, &format!("/api/v1/devices/{id}/quick-charge")).await;
+    assert!(res.status().is_success());
+    assert!(store.get_quick_charge_session(&id).await.unwrap().is_none());
 }

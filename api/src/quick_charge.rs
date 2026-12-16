@@ -150,20 +150,26 @@ pub async fn start(
 
     // Build overrides in safe write order: limits/window/mode first, enable last.
     // Never touch ac_charge_current or charge_current (hardware/breaker limits).
-    let mut overrides: Vec<(&str, &str)> = vec![("ac_charge_soc_limit", "100")];
+    // Skip any key that already holds the desired value to avoid unnecessary
+    // holding-register writes on start and restore.
+    let mut desired: Vec<(&str, &str)> = vec![("ac_charge_soc_limit", "100")];
     if let Some(SettingValueDto::Number { value, .. }) = by_key.get("ac_charge_power_percent")
         && *value <= 0.0
     {
-        overrides.push(("ac_charge_power_percent", "100"));
+        desired.push(("ac_charge_power_percent", "100"));
     }
-    overrides.push(("ac_charge_window_3", "00:00-23:59"));
-    overrides.push(("ac_charge_type", "1"));
-    overrides.push(("ac_charge_enabled", "true"));
+    desired.push(("ac_charge_window_3", "00:00-23:59"));
+    desired.push(("ac_charge_type", "1"));
+    desired.push(("ac_charge_enabled", "true"));
 
-    let mut previous_settings = HashMap::with_capacity(overrides.len());
-    for &(key, _) in &overrides {
+    let mut overrides: Vec<(&str, &str)> = Vec::with_capacity(desired.len());
+    let mut previous_settings = HashMap::with_capacity(desired.len());
+    for (key, target) in desired {
         let orig = setting_to_write_value(by_key[key]);
-        previous_settings.insert(key.to_string(), orig);
+        if orig != target {
+            overrides.push((key, target));
+            previous_settings.insert(key.to_string(), orig);
+        }
     }
 
     let now = Utc::now();
@@ -198,22 +204,24 @@ pub async fn start(
         written.push(key);
         if let Err(e) = access.write_setting(key, val).await {
             let err_msg = format!("failed to write '{key}': {e}");
-            // Roll back all touched settings (including `key`) in reverse order.
-            let mut rollback_err: Option<String> = None;
-            for &rk in written.iter().rev() {
-                if let Some(orig) = previous_settings.get(rk)
-                    && let Err(re) = access.write_setting(rk, orig).await
-                {
-                    rollback_err = Some(format!("rollback '{rk}' failed: {re}"));
-                }
-            }
-            if let Some(re) = rollback_err {
-                // Keep session in restoring state so the supervisor retries.
+            let to_restore: HashMap<String, String> = written
+                .iter()
+                .filter_map(|&rk| {
+                    previous_settings
+                        .get(rk)
+                        .map(|orig| (rk.to_string(), orig.clone()))
+                })
+                .collect();
+            if let Err(re) = restore_settings(access.as_ref(), &to_restore).await {
+                let re_msg = format!("rollback failed: {re}");
+                // Keep session in restoring state so the supervisor retries
+                // only the keys that were actually touched.
+                session.previous_settings = to_restore;
                 session.restoring = true;
                 session.ends_at = Utc::now();
-                session.last_error = Some(re.clone());
+                session.last_error = Some(re_msg.clone());
                 let _ = state.store.upsert_quick_charge_session(&session).await;
-                return Err(ApiError::Internal(format!("{err_msg}; {re}")));
+                return Err(ApiError::Internal(format!("{err_msg}; {re_msg}")));
             }
             let _ = state.store.delete_quick_charge_session(device_id).await;
             return Err(ApiError::Internal(err_msg));
@@ -284,20 +292,42 @@ async fn restore_settings(
     access: &dyn SettingsAccess,
     previous: &HashMap<String, String>,
 ) -> anyhow::Result<()> {
-    let mut restored = std::collections::HashSet::new();
-    for &key in RESTORE_ORDER {
-        if let Some(val) = previous.get(key) {
-            access.write_setting(key, val).await?;
-            restored.insert(key);
+    if previous.is_empty() {
+        return Ok(());
+    }
+    let current: HashMap<String, String> = access
+        .read_settings()
+        .await?
+        .into_iter()
+        .map(|d| (d.key, setting_to_write_value(&d.setting)))
+        .collect();
+
+    let mut seen = std::collections::HashSet::new();
+    let mut first_err: Option<anyhow::Error> = None;
+    let ordered = RESTORE_ORDER
+        .iter()
+        .copied()
+        .chain(previous.keys().map(String::as_str));
+    for key in ordered {
+        if !seen.insert(key) {
+            continue;
+        }
+        let Some(orig) = previous.get(key) else {
+            continue;
+        };
+        if current.get(key) == Some(orig) {
+            continue;
+        }
+        if let Err(e) = access.write_setting(key, orig).await
+            && first_err.is_none()
+        {
+            first_err = Some(anyhow::anyhow!("'{key}': {e}"));
         }
     }
-    // Restore any unexpected extra keys defensively.
-    for (key, val) in previous {
-        if !restored.contains(key.as_str()) {
-            access.write_setting(key, val).await?;
-        }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Check all persisted quick-charge sessions and restore any that have expired
