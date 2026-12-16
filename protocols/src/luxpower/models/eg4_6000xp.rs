@@ -247,11 +247,15 @@ const SETTINGS: &[SettingDef] = &[
         },
     },
     SettingDef {
+        // The 2023.10.28 PDF lists ACChgSOCLimit at reg 67 (hybrid/LXP map) and
+        // leaves reg 161 blank right after 160 (ACChgStartSOC). On live 6000XP
+        // firmware, reg 67 reads 0 and rejects writes with Modbus exception 0x02
+        // (illegal data address), while reg 161 is the writable AC charge end SOC.
         key: "ac_charge_soc_limit",
         label: "AC charge SOC limit",
         group: "AC charge",
         kind: Kind::Number {
-            reg: 67,
+            reg: 161,
             scale: 1.0,
             min: 0.0,
             max: 100.0,
