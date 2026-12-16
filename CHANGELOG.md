@@ -4,6 +4,31 @@ All notable changes to Solar Monitor are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-16
+
+### Fixed
+
+- **EG4 6000XP Quick Charge (`ac_charge_soc_limit`):** Mapped
+  `ac_charge_soc_limit` to holding register `161` (`ACChgEndSOC`) instead of
+  `67`, which live 6000XP firmware rejects with Modbus exception `0x02`
+  (illegal data address).
+- **LuxPower 7-byte Modbus exception frames:** Replaced `tokio-modbus` in
+  `modbus_rtu` with direct RTU framing for FC `0x03`/`0x04`/`0x06` so
+  LuxPower's 7-byte exception responses decode immediately into descriptive
+  Modbus errors instead of failing CRC and stalling until timeout. Waits the
+  inter-request quiet gap before reopening the serial port and clears stale
+  RX input before requests.
+- **Quick Charge rollback & restore recovery:** Skips overrides that already
+  match the Quick Charge target on start, and reads current inverter settings
+  before writing during restore/rollback so non-mutating write failures roll
+  back cleanly instead of leaving a stuck `restoring` session retrying
+  indefinitely.
+
+### Security
+
+- Bumped `lettre` to `0.11.26` (with `email-encoding` `0.4.4`) for
+  RUSTSEC-2026-0665 through RUSTSEC-2026-0669.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added
