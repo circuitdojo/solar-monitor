@@ -58,6 +58,11 @@ export type WriteSettingRequestDto = { value: string }
 
 export type DataBoundsDto = { earliest: string | null; latest: string | null }
 
+/**
+ * Aggregated energy totals (kWh) over a requested time window.
+ */
+export type EnergySummaryDto = { solarKwh: number; loadKwh: number; chargedKwh: number; dischargedKwh: number; importedKwh: number; exportedKwh: number; generatorKwh: number | null; hasData: boolean }
+
 export type StartQuickChargeRequestDto = { durationMinutes: number | null }
 
 export type QuickChargeStatusDto = { deviceId: string; active: boolean; startedAt: string | null; endsAt: string | null; durationMinutes: number | null; restoring: boolean; lastError: string | null }

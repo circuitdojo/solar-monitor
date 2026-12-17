@@ -838,6 +838,115 @@ async fn combined_info_and_history() {
     )
     .await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Single-device and combined energy endpoints
+    let res = get(
+        &app,
+        "/api/v1/devices/inv1/data/energy?start=2026-02-01T00:00:00Z&end=2026-01-01T00:00:00Z",
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    let t0 = base - chrono::Duration::hours(2);
+    for (id, offset_m, pv1, load, gen_kwh) in [
+        ("inv1", 0, 1.0, 2.0, None),
+        ("inv1", 30, 2.5, 3.2, None),
+        ("inv2", 0, 0.5, 1.0, Some(0.0)),
+        ("inv2", 30, 1.5, 1.8, Some(0.7)),
+    ] {
+        let ts = t0 + chrono::Duration::minutes(offset_m);
+        let mut custom = std::collections::HashMap::from([
+            ("pv1_day_kwh".into(), pv1),
+            ("load_day_kwh".into(), load),
+        ]);
+        if let Some(g) = gen_kwh {
+            custom.insert("gen_day_kwh".into(), g);
+        }
+        let d = dto::DeviceData {
+            device_id: id.into(),
+            timestamp: ts,
+            device_type: dto::DeviceType::SolarInverter,
+            metrics: dto::DeviceMetrics {
+                custom_metrics: custom,
+                ..Default::default()
+            },
+            status: dto::DeviceStatus {
+                is_connected: true,
+                last_seen: ts,
+                health: dto::HealthStatus::Healthy,
+                error_message: None,
+            },
+            raw_data: None,
+        };
+        state.store.store_device_data(&d).await.unwrap();
+    }
+
+    let q_start =
+        (t0 - chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let q_end =
+        (t0 + chrono::Duration::minutes(40)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let res = get(
+        &app,
+        &format!("/api/v1/devices/inv1/data/energy?start={q_start}&end={q_end}"),
+    )
+    .await;
+    assert!(res.status().is_success());
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let e1: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(e1["hasData"], true);
+    assert_eq!(e1["solarKwh"], 1.5);
+    assert_eq!(e1["loadKwh"], 1.2);
+    assert!(e1["generatorKwh"].is_null());
+
+    let res = get(
+        &app,
+        &format!("/api/v1/combined/energy?start={q_start}&end={q_end}"),
+    )
+    .await;
+    assert!(res.status().is_success());
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let ec: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ec["hasData"], true);
+    assert_eq!(ec["solarKwh"], 2.5);
+    assert_eq!(ec["loadKwh"], 2.0);
+    assert_eq!(ec["generatorKwh"], 0.7);
+
+    // Partial coverage (only inv1 has data in an earlier window): combined must
+    // report hasData = false rather than a partial total.
+    let solo_ts = t0 - chrono::Duration::hours(4);
+    state
+        .store
+        .store_device_data(&dto::DeviceData {
+            device_id: "inv1".into(),
+            timestamp: solo_ts,
+            device_type: dto::DeviceType::SolarInverter,
+            metrics: dto::DeviceMetrics {
+                custom_metrics: std::collections::HashMap::from([("load_day_kwh".into(), 5.0)]),
+                ..Default::default()
+            },
+            status: dto::DeviceStatus {
+                is_connected: true,
+                last_seen: solo_ts,
+                health: dto::HealthStatus::Healthy,
+                error_message: None,
+            },
+            raw_data: None,
+        })
+        .await
+        .unwrap();
+    let p_start =
+        (solo_ts - chrono::Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let p_end =
+        (solo_ts + chrono::Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let res = get(
+        &app,
+        &format!("/api/v1/combined/energy?start={p_start}&end={p_end}"),
+    )
+    .await;
+    assert!(res.status().is_success());
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let partial: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(partial["hasData"], false);
 }
 
 #[tokio::test]

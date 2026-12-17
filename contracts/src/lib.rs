@@ -329,6 +329,22 @@ pub struct DataBoundsDto {
     pub latest: Option<DateTime<Utc>>,
 }
 
+/// Aggregated energy totals (kWh) over a requested time window.
+#[derive(Type, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EnergySummaryDto {
+    pub solar_kwh: f64,
+    pub load_kwh: f64,
+    pub charged_kwh: f64,
+    pub discharged_kwh: f64,
+    pub imported_kwh: f64,
+    pub exported_kwh: f64,
+    /// Present when generator energy data was recorded in the window.
+    pub generator_kwh: Option<f64>,
+    /// True when at least one sample/hour existed in the requested window.
+    pub has_data: bool,
+}
+
 // Quick charge (timed AC-charge override with automatic restore)
 
 #[derive(Type, Debug, Clone, Serialize, Deserialize, Default)]
