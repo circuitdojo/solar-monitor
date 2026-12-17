@@ -113,6 +113,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/devices/{id}/data/bounds",
             get(get_device_data_bounds),
         )
+        .route(
+            "/api/v1/devices/{id}/data/energy",
+            get(get_device_energy_summary),
+        )
         .route("/api/v1/devices/{id}/data/latest", get(get_latest_data))
         .route("/api/v1/devices/export", get(export_devices))
         .route("/api/v1/devices/import", post(import_devices))
@@ -120,6 +124,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/combined", get(combined_info))
         .route("/api/v1/combined/data", get(get_combined_data_range))
         .route("/api/v1/combined/bounds", get(get_combined_data_bounds))
+        .route("/api/v1/combined/energy", get(get_combined_energy_summary))
         .route(
             "/api/v1/notifications/channels",
             get(list_notification_channels).post(upsert_notification_channel),
@@ -779,6 +784,20 @@ async fn get_device_data_bounds(
     Ok(Json(contracts::DataBoundsDto { earliest, latest }))
 }
 
+async fn get_device_energy_summary(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<RangeQuery>,
+) -> ApiResult<Json<contracts::EnergySummaryDto>> {
+    let (start, end) = parse_range(&q)?;
+    let summary = state
+        .store
+        .get_device_energy_summary(&id, start, end)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(summary))
+}
+
 async fn combined_info(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
 ) -> Json<contracts::CombinedInfoDto> {
@@ -859,6 +878,46 @@ async fn get_combined_data_bounds(
         }));
     }
     Ok(Json(contracts::DataBoundsDto { earliest, latest }))
+}
+
+async fn get_combined_energy_summary(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<RangeQuery>,
+) -> ApiResult<Json<contracts::EnergySummaryDto>> {
+    let (start, end) = parse_range(&q)?;
+    let sys = combined::resolve(&*state.devices.lock().await, &state.registry)
+        .map_err(ApiError::BadRequest)?;
+    let mut sum = contracts::EnergySummaryDto::default();
+    let mut gen_sum: Option<f64> = None;
+    for id in sys.poll_secs.keys() {
+        let part = state
+            .store
+            .get_device_energy_summary(id, start, end)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        if !part.has_data {
+            return Ok(Json(contracts::EnergySummaryDto::default()));
+        }
+        sum.solar_kwh += part.solar_kwh;
+        sum.load_kwh += part.load_kwh;
+        sum.charged_kwh += part.charged_kwh;
+        sum.discharged_kwh += part.discharged_kwh;
+        sum.imported_kwh += part.imported_kwh;
+        sum.exported_kwh += part.exported_kwh;
+        if let Some(g) = part.generator_kwh {
+            gen_sum = Some(gen_sum.unwrap_or(0.0) + g);
+        }
+    }
+    let round = |v: f64| (v * 1000.0).round() / 1000.0;
+    sum.solar_kwh = round(sum.solar_kwh);
+    sum.load_kwh = round(sum.load_kwh);
+    sum.charged_kwh = round(sum.charged_kwh);
+    sum.discharged_kwh = round(sum.discharged_kwh);
+    sum.imported_kwh = round(sum.imported_kwh);
+    sum.exported_kwh = round(sum.exported_kwh);
+    sum.generator_kwh = gen_sum.map(round);
+    sum.has_data = true;
+    Ok(Json(sum))
 }
 
 async fn dashboard_data(

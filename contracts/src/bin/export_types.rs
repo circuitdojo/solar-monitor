@@ -67,6 +67,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     out.push_str("\n\n");
     out.push_str(&ts::export::<DataBoundsDto>(&conf)?);
     out.push_str("\n\n");
+    out.push_str(&ts::export::<EnergySummaryDto>(&conf)?);
+    out.push_str("\n\n");
     out.push_str(&ts::export::<StartQuickChargeRequestDto>(&conf)?);
     out.push_str("\n\n");
     out.push_str(&ts::export::<QuickChargeStatusDto>(&conf)?);

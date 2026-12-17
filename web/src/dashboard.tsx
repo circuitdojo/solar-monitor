@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
-import { DataBoundsDto, DeviceData, QuickChargeStatusDto } from '../../types/ts'
+import { DataBoundsDto, DeviceData, EnergySummaryDto, QuickChargeStatusDto } from '../../types/ts'
 import { COMBINED_ID, DeviceSelect, combinedLabel, useCombinedInfo, useDeviceSelection, useDevices } from './device-select'
 import { PageShell, PageTitle } from './layout'
 
@@ -71,6 +71,10 @@ function dataEndpoint(deviceId: string): string {
 
 function boundsEndpoint(deviceId: string): string {
   return deviceId === COMBINED_ID ? '/api/v1/combined/bounds' : `/api/v1/devices/${deviceId}/data/bounds`
+}
+
+function energyEndpoint(deviceId: string): string {
+  return deviceId === COMBINED_ID ? '/api/v1/combined/energy' : `/api/v1/devices/${deviceId}/data/energy`
 }
 
 // Live WebSocket stream + 1h ring buffer for the top stat tiles & sparklines.
@@ -240,6 +244,96 @@ function useChartHistory(
   }, [deviceId, windowEnd, preset.id, preset.ms, preset.bucketSeconds, latestLive])
 
   return { samples, loading, error, domain }
+}
+
+// Fetches aggregated energy totals (kWh) for the selected chart window.
+// Refreshes every 60s while tailing live (`windowEnd === null`).
+function useEnergySummary(
+  deviceId: string | null,
+  preset: RangePreset,
+  windowEnd: number | null,
+  hasLive: boolean,
+) {
+  const [summary, setSummary] = useState<EnergySummaryDto | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const prevDeviceRef = useRef<string | null>(deviceId)
+  const prevHasLiveRef = useRef(hasLive)
+  const silentReloadRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    setError(null)
+    if (prevDeviceRef.current !== deviceId) {
+      prevDeviceRef.current = deviceId
+      setSummary(null)
+    }
+    if (!deviceId) {
+      setSummary(null)
+      setLoading(false)
+      silentReloadRef.current = null
+      return
+    }
+
+    let cancelled = false
+    let activeAbort: AbortController | null = null
+
+    async function load(silent: boolean) {
+      activeAbort?.abort()
+      const ac = new AbortController()
+      activeAbort = ac
+      if (!silent) setLoading(true)
+      const end = windowEnd ?? Date.now()
+      const start = end - preset.ms
+      const params = new URLSearchParams({
+        start: new Date(start).toISOString(),
+        end: new Date(end).toISOString(),
+      })
+      try {
+        const res = await fetch(`${energyEndpoint(deviceId!)}?${params.toString()}`, { signal: ac.signal })
+        if (!res.ok) throw new Error(`${res.status} ${(await res.json().catch(() => null))?.details ?? res.statusText}`)
+        const data: EnergySummaryDto = await res.json()
+        if (cancelled || ac.signal.aborted) return
+        setSummary(data)
+        setError(null)
+        setLoading(false)
+      } catch (e: any) {
+        if (cancelled || ac.signal.aborted || e?.name === 'AbortError') return
+        setError(String(e))
+        setLoading(false)
+      }
+    }
+
+    silentReloadRef.current = () => { load(true) }
+    load(false)
+    if (windowEnd !== null) {
+      return () => {
+        cancelled = true
+        activeAbort?.abort()
+        silentReloadRef.current = null
+      }
+    }
+    const timer = setInterval(() => { load(true) }, 60_000)
+    return () => {
+      cancelled = true
+      activeAbort?.abort()
+      silentReloadRef.current = null
+      clearInterval(timer)
+    }
+  }, [deviceId, preset.id, preset.ms, windowEnd])
+
+  // On a brand-new empty DB in live mode, refresh once when `hasLive` flips
+  // false -> true rather than waiting for the 60s timer (and never on
+  // `windowEnd` changes, where the main effect already triggered `load(false)`).
+  useEffect(() => {
+    const justBecameLive = !prevHasLiveRef.current && hasLive
+    prevHasLiveRef.current = hasLive
+    if (justBecameLive && windowEnd === null && summary != null && !summary.hasData) {
+      silentReloadRef.current?.()
+    }
+  }, [hasLive, windowEnd, summary])
+
+  return { summary, loading, error }
 }
 
 // Polls persisted quick-charge sessions and keeps a 1s UI countdown when active.
@@ -810,10 +904,11 @@ function ChartHistoryBar({
   )
 }
 
-function EnergyBars({ rows }: { rows: { label: string; kwh: number }[] }) {
+function EnergyBars({ rows, loading }: { rows: { label: string; kwh: number }[]; loading?: boolean }) {
   const max = Math.max(0.1, ...rows.map(r => r.kwh))
+  const fmtKwh = (v: number) => v.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   return (
-    <div class="space-y-2">
+    <div class="space-y-2" style={{ opacity: loading ? 0.55 : 1, transition: 'opacity 120ms' }}>
       {rows.map(r => (
         <div class="flex items-center gap-2 text-sm">
           <div class="w-24 shrink-0" style={{ color: 'var(--vz-ink-2)' }}>{r.label}</div>
@@ -827,7 +922,7 @@ function EnergyBars({ rows }: { rows: { label: string; kwh: number }[] }) {
                 borderRadius: '0 4px 4px 0',
               }}
             />
-            <span class="tabular-nums whitespace-nowrap" style={{ color: 'var(--vz-ink)' }}>{r.kwh.toFixed(1)} kWh</span>
+            <span class="tabular-nums whitespace-nowrap" style={{ color: 'var(--vz-ink)' }}>{fmtKwh(r.kwh)} kWh</span>
           </div>
         </div>
       ))}
@@ -901,6 +996,12 @@ export function DashboardPage() {
     windowEnd,
     latest,
   )
+  const { summary: energySummary, loading: energyLoading, error: energyError } = useEnergySummary(
+    selectedId,
+    preset,
+    windowEnd,
+    latest != null,
+  )
 
   // Quick Charge targets: the selected single inverter, or all configurable
   // members when viewing the combined parallel system.
@@ -918,7 +1019,7 @@ export function DashboardPage() {
   const [qcBusy, setQcBusy] = useState(false)
   const [qcError, setQcError] = useState<string | null>(null)
 
-  const error = devicesError || liveError || chartError
+  const error = devicesError || liveError || chartError || energyError
   const stale = latest ? Date.now() - latest.t > 30_000 : true
 
   const selectPreset = (id: RangeId) => {
@@ -1018,15 +1119,15 @@ export function DashboardPage() {
 
   const c = latest?.custom || {}
   const solarDay = (c['pv1_day_kwh'] ?? 0) + (c['pv2_day_kwh'] ?? 0) + (c['pv3_day_kwh'] ?? 0)
-  const energyRows = latest
+  const energyRows = energySummary?.hasData
     ? [
-        { label: 'Solar', kwh: solarDay },
-        { label: 'Load', kwh: c['load_day_kwh'] ?? 0 },
-        { label: 'Charged', kwh: c['charge_day_kwh'] ?? 0 },
-        { label: 'Discharged', kwh: c['discharge_day_kwh'] ?? 0 },
-        { label: 'Imported', kwh: c['import_day_kwh'] ?? 0 },
-        { label: 'Exported', kwh: c['export_day_kwh'] ?? 0 },
-        ...(c['ac_input_is_generator'] === 1 ? [{ label: 'Generator', kwh: c['gen_day_kwh'] ?? 0 }] : []),
+        { label: 'Solar', kwh: energySummary.solarKwh },
+        { label: 'Load', kwh: energySummary.loadKwh },
+        { label: 'Charged', kwh: energySummary.chargedKwh },
+        { label: 'Discharged', kwh: energySummary.dischargedKwh },
+        { label: 'Imported', kwh: energySummary.importedKwh },
+        { label: 'Exported', kwh: energySummary.exportedKwh },
+        ...(energySummary.generatorKwh != null ? [{ label: 'Generator', kwh: energySummary.generatorKwh }] : []),
       ]
     : []
 
@@ -1204,8 +1305,14 @@ export function DashboardPage() {
                 loading={chartLoading}
               />
             </Card>
-            <Card title="Energy today">
-              {energyRows.length ? <EnergyBars rows={energyRows} /> : <div style={{ color: 'var(--vz-ink-3)' }}>Waiting for data…</div>}
+            <Card title={`Energy — ${windowLabel}`}>
+              {energyRows.length ? (
+                <EnergyBars rows={energyRows} loading={energyLoading} />
+              ) : (
+                <div class="text-sm" style={{ color: 'var(--vz-ink-3)' }}>
+                  {energyLoading ? 'Loading history…' : emptyChartText}
+                </div>
+              )}
             </Card>
           </div>
 

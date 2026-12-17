@@ -2,7 +2,9 @@
 
 use anyhow::Result;
 use chrono::{DateTime, DurationRound, Utc};
-use contracts::{DeviceData, DeviceMetrics, DeviceStatus, DeviceType, HealthStatus};
+use contracts::{
+    DeviceData, DeviceMetrics, DeviceStatus, DeviceType, EnergySummaryDto, HealthStatus,
+};
 use solar_monitor_core::DeviceConfig;
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqlitePoolOptions;
@@ -440,6 +442,358 @@ impl DataStore {
             (a, b) => a.or(b),
         };
         Ok((earliest, latest))
+    }
+
+    /// Aggregate energy totals (kWh) over `[start_time, end_time]` for a single
+    /// device by accumulating positive deltas and midnight resets across its
+    /// daily `*_day_kwh` counters.
+    ///
+    /// Uses `device_data_hourly` (`metrics_min`/`metrics_max`) for completed
+    /// hours strictly inside the window (so long ranges like 30d/90d/1y stay
+    /// fast and are never smeared by multi-hour averaging) and reads raw rows
+    /// from `device_data` for partial boundary hours and unrolled spans.
+    pub async fn get_device_energy_summary(
+        &self,
+        device_id: &str,
+        start_time: DateTime<Utc>,
+        end_time: DateTime<Utc>,
+    ) -> Result<EnergySummaryDto> {
+        if start_time > end_time {
+            return Ok(EnergySummaryDto::default());
+        }
+
+        let start_hour = align_bucket(start_time, 3600);
+        let end_hour = align_bucket(end_time, 3600);
+        let first_full_hour = if start_time == start_hour {
+            start_hour
+        } else {
+            start_hour + chrono::Duration::hours(1)
+        };
+
+        // 1. Load hourly aggregates for hours starting in [first_full_hour, end_time).
+        let mut hourly: BTreeMap<DateTime<Utc>, (EnergyCounters, EnergyCounters)> =
+            if first_full_hour < end_time {
+                self.fetch_hourly_energy_points(device_id, first_full_hour, end_time)
+                    .await?
+            } else {
+                BTreeMap::new()
+            };
+
+        // 2. Load raw checkpoints for any uncovered or partial boundary spans.
+        let mut raw_head = Vec::new();
+        let mut raw_tail = Vec::new();
+
+        if let (Some(&first_h), Some(&last_h)) = (hourly.keys().next(), hourly.keys().next_back()) {
+            if first_h > start_time {
+                let head_end = first_h - chrono::Duration::nanoseconds(1);
+                if head_end >= start_time {
+                    raw_head = self
+                        .fetch_raw_energy_points(device_id, start_time, head_end)
+                        .await?;
+                }
+            }
+
+            // If `end_time` falls before the end of `last_h`, prefer raw rows
+            // inside `[last_h, end_time]` so we don't include energy accrued
+            // after `end_time`. Distinguish pruned history (no raw rows exist
+            // anywhere in `last_h`) from an outage in `[last_h, end_time]` with
+            // raw rows later in `(end_time, last_h + 1h)`.
+            if last_h == end_hour && end_time < end_hour + chrono::Duration::seconds(3599) {
+                let partial_start = last_h.max(start_time);
+                let partial = self
+                    .fetch_raw_energy_points(device_id, partial_start, end_time)
+                    .await?;
+                if !partial.is_empty() || self.has_raw_rows_in_hour(device_id, last_h).await? {
+                    hourly.remove(&last_h);
+                    raw_tail = partial;
+                }
+            } else {
+                let tail_start = (last_h + chrono::Duration::hours(1)).max(start_time);
+                if tail_start <= end_time {
+                    raw_tail = self
+                        .fetch_raw_energy_points(device_id, tail_start, end_time)
+                        .await?;
+                }
+            }
+        } else {
+            raw_head = self
+                .fetch_raw_energy_points(device_id, start_time, end_time)
+                .await?;
+        }
+
+        if raw_head.is_empty() && hourly.is_empty() && raw_tail.is_empty() {
+            return Ok(EnergySummaryDto::default());
+        }
+
+        // 3. Seed baseline from the most recent reading in `[start_time - 1h, start_time)`
+        // so the first in-range increment (or a midnight reset right at `start_time`)
+        // is captured without pulling in stale readings from days-long outages.
+        // When `raw_head` is non-empty, never fall back to `start_hour`'s hourly
+        // `metrics_max` (which reflects values up to `start_hour + 59m59s`, AFTER
+        // `raw_head[0]`).
+        let mut acc = EnergyAccumulator::default();
+        let raw_starts_in_start_hour = raw_head
+            .first()
+            .is_some_and(|(ts, _)| align_bucket(*ts, 3600) == start_hour);
+        let hourly_seed_cutoff = if raw_starts_in_start_hour {
+            start_hour
+        } else {
+            start_time
+        };
+        if let Some((ts, c)) = self
+            .fetch_energy_seed_before(device_id, start_time, hourly_seed_cutoff)
+            .await?
+        {
+            acc.seed(ts, &c);
+        }
+
+        for (ts, c) in &raw_head {
+            acc.push(*ts, c);
+        }
+
+        let hourly_vec: Vec<(DateTime<Utc>, EnergyCounters, EnergyCounters)> = hourly
+            .into_iter()
+            .map(|(h, (min_c, max_c))| (h, min_c, max_c))
+            .collect();
+        // When `raw_tail` is empty, peek one reading after the final hourly
+        // bucket (within < 24h) so `push_hourly` can confirm clean midnight
+        // resets on historical windows without false positives on fast/slow clocks.
+        let tail_lookahead = if raw_tail.is_empty()
+            && let Some((last_h, _, _)) = hourly_vec.last()
+        {
+            self.fetch_energy_lookahead_after(device_id, *last_h + chrono::Duration::hours(1))
+                .await?
+        } else {
+            None
+        };
+        for (i, (hour_start, min_c, max_c)) in hourly_vec.iter().enumerate() {
+            let hour_end = *hour_start + chrono::Duration::seconds(3599);
+            let next_min = if let Some((next_h, next_min_c, _)) = hourly_vec.get(i + 1) {
+                (*next_h - *hour_start < chrono::Duration::hours(24)).then_some(next_min_c)
+            } else if let Some((tail_ts, tail_c)) = raw_tail.first() {
+                (*tail_ts - hour_end < chrono::Duration::hours(24)).then_some(tail_c)
+            } else {
+                tail_lookahead.as_ref()
+            };
+            acc.push_hourly(*hour_start, min_c, max_c, next_min);
+        }
+
+        for (ts, c) in &raw_tail {
+            acc.push(*ts, c);
+        }
+
+        Ok(acc.finish())
+    }
+
+    async fn has_raw_rows_in_hour(
+        &self,
+        device_id: &str,
+        hour_start: DateTime<Utc>,
+    ) -> Result<bool> {
+        let hour_end = hour_start + chrono::Duration::hours(1);
+        let row = sqlx::query(
+            "SELECT 1 FROM device_data WHERE device_id = ? AND timestamp >= ? AND timestamp < ? LIMIT 1",
+        )
+        .bind(device_id)
+        .bind(hour_start)
+        .bind(hour_end)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    async fn fetch_hourly_energy_points(
+        &self,
+        device_id: &str,
+        from: DateTime<Utc>,
+        to_exclusive: DateTime<Utc>,
+    ) -> Result<BTreeMap<DateTime<Utc>, (EnergyCounters, EnergyCounters)>> {
+        use sqlx::Row;
+
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                hour_start,
+                json_extract(metrics_min, '$.customMetrics') AS min_cm,
+                json_extract(metrics_max, '$.customMetrics') AS max_cm
+            FROM device_data_hourly
+            WHERE device_id = ? AND hour_start >= ? AND hour_start < ?
+            ORDER BY hour_start ASC
+            "#,
+        )
+        .bind(device_id)
+        .bind(from)
+        .bind(to_exclusive)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = BTreeMap::new();
+        for r in rows {
+            let hour_start: DateTime<Utc> = r.get("hour_start");
+            let min_c = EnergyCounters::from_json(r.get("min_cm"));
+            let max_c = EnergyCounters::from_json(r.get("max_cm"));
+            out.insert(hour_start, (min_c, max_c));
+        }
+        Ok(out)
+    }
+
+    async fn fetch_raw_energy_points(
+        &self,
+        device_id: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<(DateTime<Utc>, EnergyCounters)>> {
+        use sqlx::Row;
+
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                timestamp,
+                json_extract(metrics, '$.customMetrics') AS cm
+            FROM device_data
+            WHERE device_id = ? AND timestamp BETWEEN ? AND ?
+            ORDER BY timestamp ASC
+            "#,
+        )
+        .bind(device_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let ts: DateTime<Utc> = r.get("timestamp");
+                (ts, EnergyCounters::from_json(r.get("cm")))
+            })
+            .collect())
+    }
+
+    async fn fetch_energy_seed_before(
+        &self,
+        device_id: &str,
+        start_time: DateTime<Utc>,
+        hourly_cutoff: DateTime<Utc>,
+    ) -> Result<Option<(DateTime<Utc>, EnergyCounters)>> {
+        use sqlx::Row;
+
+        let window_start = start_time - chrono::Duration::hours(1);
+
+        let raw = sqlx::query(
+            r#"
+            SELECT
+                timestamp,
+                json_extract(metrics, '$.customMetrics') AS cm
+            FROM device_data
+            WHERE device_id = ? AND timestamp >= ? AND timestamp < ?
+            ORDER BY timestamp DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(device_id)
+        .bind(window_start)
+        .bind(start_time)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some(r) = raw {
+            let ts: DateTime<Utc> = r.get("timestamp");
+            return Ok(Some((ts, EnergyCounters::from_json(r.get("cm")))));
+        }
+
+        let hourly_window_start = hourly_cutoff - chrono::Duration::hours(1);
+        let hourly = sqlx::query(
+            r#"
+            SELECT
+                hour_start,
+                json_extract(metrics_max, '$.customMetrics') AS cm
+            FROM device_data_hourly
+            WHERE device_id = ? AND hour_start >= ? AND hour_start < ?
+            ORDER BY hour_start DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(device_id)
+        .bind(hourly_window_start)
+        .bind(hourly_cutoff)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(hourly.map(|r| {
+            let hour_start: DateTime<Utc> = r.get("hour_start");
+            (
+                hour_start + chrono::Duration::seconds(3599),
+                EnergyCounters::from_json(r.get("cm")),
+            )
+        }))
+    }
+
+    async fn fetch_energy_lookahead_after(
+        &self,
+        device_id: &str,
+        after: DateTime<Utc>,
+    ) -> Result<Option<EnergyCounters>> {
+        use sqlx::Row;
+
+        let horizon = after + chrono::Duration::hours(23);
+
+        let raw = sqlx::query(
+            r#"
+            SELECT
+                timestamp,
+                json_extract(metrics, '$.customMetrics') AS cm
+            FROM device_data
+            WHERE device_id = ? AND timestamp >= ? AND timestamp < ?
+            ORDER BY timestamp ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(device_id)
+        .bind(after)
+        .bind(horizon)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|r| {
+            let ts: DateTime<Utc> = r.get("timestamp");
+            (ts, EnergyCounters::from_json(r.get("cm")))
+        });
+
+        let hourly = sqlx::query(
+            r#"
+            SELECT
+                hour_start,
+                json_extract(metrics_min, '$.customMetrics') AS cm
+            FROM device_data_hourly
+            WHERE device_id = ? AND hour_start >= ? AND hour_start < ?
+            ORDER BY hour_start ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(device_id)
+        .bind(after)
+        .bind(horizon)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|r| {
+            let hour_start: DateTime<Utc> = r.get("hour_start");
+            (hour_start, EnergyCounters::from_json(r.get("cm")))
+        });
+
+        // Pick whichever source is chronologically earlier so a raw row hours
+        // later (after a retention-prune cutoff) never shadows an immediately
+        // adjacent pruned hourly bucket.
+        Ok(match (raw, hourly) {
+            (Some((raw_ts, raw_c)), Some((hour_start, hourly_c))) => {
+                if hour_start + chrono::Duration::hours(1) <= raw_ts {
+                    Some(hourly_c)
+                } else {
+                    Some(raw_c)
+                }
+            }
+            (Some((_, c)), None) | (None, Some((_, c))) => Some(c),
+            (None, None) => None,
+        })
     }
 
     /// Roll up completed hours (strictly before the current UTC hour) from
@@ -1148,4 +1502,230 @@ fn device_type_to_str(dt: DeviceType) -> String {
         DeviceType::EnergyMeter => "energymeter",
     }
     .to_string()
+}
+
+#[derive(Default, serde::Deserialize)]
+struct EnergyCounters {
+    #[serde(rename = "pv1_day_kwh")]
+    pv1: Option<f64>,
+    #[serde(rename = "pv2_day_kwh")]
+    pv2: Option<f64>,
+    #[serde(rename = "pv3_day_kwh")]
+    pv3: Option<f64>,
+    #[serde(rename = "load_day_kwh")]
+    load: Option<f64>,
+    #[serde(rename = "charge_day_kwh")]
+    charge: Option<f64>,
+    #[serde(rename = "discharge_day_kwh")]
+    discharge: Option<f64>,
+    #[serde(rename = "import_day_kwh")]
+    import: Option<f64>,
+    #[serde(rename = "export_day_kwh")]
+    export: Option<f64>,
+    #[serde(rename = "gen_day_kwh")]
+    generator: Option<f64>,
+}
+
+impl EnergyCounters {
+    fn from_json(raw: Option<String>) -> Self {
+        raw.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+struct CounterAcc {
+    total: f64,
+    prev: Option<(DateTime<Utc>, f64)>,
+    seen: bool,
+}
+
+impl CounterAcc {
+    const RESET_EPS: f64 = 1e-6;
+
+    fn seed(&mut self, ts: DateTime<Utc>, val: Option<f64>) {
+        if let Some(v) = val.filter(|v| v.is_finite()) {
+            self.prev = Some((ts, v));
+        }
+    }
+
+    fn push(&mut self, ts: DateTime<Utc>, val: Option<f64>) {
+        let Some(v) = val.filter(|v| v.is_finite()) else {
+            return;
+        };
+        self.seen = true;
+        if let Some((prev_ts, prev_v)) = self.prev {
+            let elapsed = ts.signed_duration_since(prev_ts);
+            if elapsed >= chrono::Duration::hours(24) || v + Self::RESET_EPS < prev_v {
+                self.total += v.max(0.0);
+            } else if v > prev_v {
+                self.total += v - prev_v;
+            }
+        }
+        self.prev = Some((ts, v));
+    }
+
+    fn push_hourly(
+        &mut self,
+        hour_start: DateTime<Utc>,
+        min_val: Option<f64>,
+        max_val: Option<f64>,
+        next_min_val: Option<f64>,
+    ) {
+        let Some(max_v) = max_val.filter(|v| v.is_finite()) else {
+            return;
+        };
+        let min_v = min_val.filter(|v| v.is_finite());
+        let next_min = next_min_val.filter(|v| v.is_finite());
+        let ts = hour_start + chrono::Duration::seconds(3599);
+
+        if self.prev.is_none()
+            && let Some(lo) = min_v
+        {
+            self.seed(hour_start, Some(lo));
+        }
+
+        self.seen = true;
+        if let Some((prev_ts, prev_v)) = self.prev {
+            let elapsed = ts.signed_duration_since(prev_ts);
+            let dropped_below_prev = max_v + Self::RESET_EPS < prev_v;
+            // Detect a clean midnight reset whose hour-0 accumulation matched or
+            // exceeded yesterday's total: the hour dipped below `prev_v` and
+            // next-hour data confirms the counter stayed at/above `max_v`
+            // (ruling out fast-clock and slow-clock resets without 2x overcounting).
+            let reset_within_hour = min_v.is_some_and(|lo| lo + Self::RESET_EPS < prev_v)
+                && next_min.is_some_and(|nm| nm + Self::RESET_EPS >= max_v);
+            if elapsed >= chrono::Duration::hours(24) || dropped_below_prev || reset_within_hour {
+                self.total += max_v.max(0.0);
+            } else if max_v > prev_v {
+                self.total += max_v - prev_v;
+            }
+        }
+        self.prev = Some((ts, max_v));
+    }
+}
+
+#[derive(Default)]
+struct EnergyAccumulator {
+    pv1: CounterAcc,
+    pv2: CounterAcc,
+    pv3: CounterAcc,
+    load: CounterAcc,
+    charge: CounterAcc,
+    discharge: CounterAcc,
+    import: CounterAcc,
+    export: CounterAcc,
+    generator: CounterAcc,
+}
+
+impl EnergyAccumulator {
+    fn seed(&mut self, ts: DateTime<Utc>, c: &EnergyCounters) {
+        self.pv1.seed(ts, c.pv1);
+        self.pv2.seed(ts, c.pv2);
+        self.pv3.seed(ts, c.pv3);
+        self.load.seed(ts, c.load);
+        self.charge.seed(ts, c.charge);
+        self.discharge.seed(ts, c.discharge);
+        self.import.seed(ts, c.import);
+        self.export.seed(ts, c.export);
+        self.generator.seed(ts, c.generator);
+    }
+
+    fn push(&mut self, ts: DateTime<Utc>, c: &EnergyCounters) {
+        self.pv1.push(ts, c.pv1);
+        self.pv2.push(ts, c.pv2);
+        self.pv3.push(ts, c.pv3);
+        self.load.push(ts, c.load);
+        self.charge.push(ts, c.charge);
+        self.discharge.push(ts, c.discharge);
+        self.import.push(ts, c.import);
+        self.export.push(ts, c.export);
+        self.generator.push(ts, c.generator);
+    }
+
+    fn push_hourly(
+        &mut self,
+        hour_start: DateTime<Utc>,
+        min_c: &EnergyCounters,
+        max_c: &EnergyCounters,
+        next_min: Option<&EnergyCounters>,
+    ) {
+        self.pv1.push_hourly(
+            hour_start,
+            min_c.pv1,
+            max_c.pv1,
+            next_min.and_then(|c| c.pv1),
+        );
+        self.pv2.push_hourly(
+            hour_start,
+            min_c.pv2,
+            max_c.pv2,
+            next_min.and_then(|c| c.pv2),
+        );
+        self.pv3.push_hourly(
+            hour_start,
+            min_c.pv3,
+            max_c.pv3,
+            next_min.and_then(|c| c.pv3),
+        );
+        self.load.push_hourly(
+            hour_start,
+            min_c.load,
+            max_c.load,
+            next_min.and_then(|c| c.load),
+        );
+        self.charge.push_hourly(
+            hour_start,
+            min_c.charge,
+            max_c.charge,
+            next_min.and_then(|c| c.charge),
+        );
+        self.discharge.push_hourly(
+            hour_start,
+            min_c.discharge,
+            max_c.discharge,
+            next_min.and_then(|c| c.discharge),
+        );
+        self.import.push_hourly(
+            hour_start,
+            min_c.import,
+            max_c.import,
+            next_min.and_then(|c| c.import),
+        );
+        self.export.push_hourly(
+            hour_start,
+            min_c.export,
+            max_c.export,
+            next_min.and_then(|c| c.export),
+        );
+        self.generator.push_hourly(
+            hour_start,
+            min_c.generator,
+            max_c.generator,
+            next_min.and_then(|c| c.generator),
+        );
+    }
+
+    fn finish(self) -> EnergySummaryDto {
+        let round = |v: f64| (v * 1000.0).round() / 1000.0;
+        let has_data = self.pv1.seen
+            || self.pv2.seen
+            || self.pv3.seen
+            || self.load.seen
+            || self.charge.seen
+            || self.discharge.seen
+            || self.import.seen
+            || self.export.seen
+            || self.generator.seen;
+        EnergySummaryDto {
+            solar_kwh: round(self.pv1.total + self.pv2.total + self.pv3.total),
+            load_kwh: round(self.load.total),
+            charged_kwh: round(self.charge.total),
+            discharged_kwh: round(self.discharge.total),
+            imported_kwh: round(self.import.total),
+            exported_kwh: round(self.export.total),
+            generator_kwh: self.generator.seen.then(|| round(self.generator.total)),
+            has_data,
+        }
+    }
 }
