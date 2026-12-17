@@ -4,6 +4,22 @@ All notable changes to Solar Monitor are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.2] - 2026-12-17
+
+### Changed
+
+- **Window-aware dashboard Energy card:** Replaced the fixed **Energy today**
+  card with **Energy — \<window\>** so Solar, Load, Charged, Discharged,
+  Imported, Exported, and Generator totals track the selected chart range
+  (`1h`–`1y`, prev/next stepping, date picker, and Live mode), matching the
+  **Power** and **Battery SOC** charts. Top **Load** and **Solar** stat tiles
+  continue to display live `today X.X kWh`.
+- **Backend energy summary endpoints:** Added
+  `GET /api/v1/devices/{id}/data/energy` and `GET /api/v1/combined/energy`
+  (`EnergySummaryDto`), aggregating daily counters across `device_data_hourly`
+  min/max rollups and raw boundary rows with midnight-reset and retention
+  boundary handling (no schema migration required).
+
 ## [0.5.1] - 2026-12-16
 
 ### Fixed
